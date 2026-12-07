@@ -7,6 +7,7 @@ import struct
 import time
 import uuid
 import zlib
+from collections import deque
 from dataclasses import dataclass
 from typing import Any, Callable
 import aiohttp
@@ -35,6 +36,17 @@ MAX_RTP_PAYLOAD = 1100  # keep RTP + transport overhead under the MTU
 AUDIO_FRAME_SAMPLES = 960  # 20 ms of Opus at 48 kHz
 VIDEO_FRAME_TICKS = 3000  # 30 fps at 90 kHz
 SILENCE_BYTES = 3
+# Egress shaping. A whole frame's packets used to go out back-to-back; large
+# motion frames and IDRs are bursts that the SFU drops pieces of. The writer
+# task drains the queue through a token bucket instead.
+PACING_BYTES_PER_SEC = 2_000_000  # 16 Mbit/s ceiling
+PACING_MIN_BYTES_PER_SEC = 125_000  # 1 Mbit/s floor when honouring REMB
+PACING_BURST_BYTES = 32_000  # tokens accumulated for an instant burst
+TX_QUEUE_MAX_PACKETS = 2048  # hard cap; the soft cap follows the pacing rate
+TX_QUEUE_MAX_SECONDS = 0.5  # overload drops frames instead of growing latency
+IDR_WAIT_SECONDS = 3.0  # resume forwarding if the requested IDR never comes
+RTX_CACHE_PACKETS = 2048  # recent video payloads kept for NACK recovery
+RATE_WINDOW_SECONDS = 5.0
 
 class SenderError(Exception):
     pass
@@ -183,6 +195,24 @@ class Sender:
         self.rtcp_received = 0
         self.pli_requests = 0
         self._udp_logged = 0
+        # Egress path: paced queue, RTX recovery and the SFU's own feedback.
+        self._tx_queue: deque[bytes] = deque()
+        self._tx_audio: deque[bytes] = deque()
+        self._tx_event = asyncio.Event()
+        self._rate_window: deque[tuple[float, int]] = deque()
+        self._rtx_seq = random.getrandbits(16)
+        self._video_rtx_cache: dict[int, tuple[int, bool, bytes]] = {}
+        self.queue_dropped = 0
+        self.nacks_received = 0
+        self.retransmits = 0
+        self.retransmit_misses = 0
+        self.rr_fraction_lost = 0
+        self.rr_cumulative_lost = 0
+        self.remb_bps = 0
+        self._awaiting_idr = False
+        self._awaiting_idr_since = 0.0
+        self._sink_wants_logged = False
+        self._rtcp_seen: set[tuple[int, int]] = set()
         # Set by the relay: ask A for a fresh IDR when the viewer needs one.
         self.on_keyframe_request: Callable[[], Any] | None = None
         self._last_pli_at = 0.0
@@ -240,7 +270,7 @@ class Sender:
         self._audio_ts = self._map_timestamp("audio", source_ts, AUDIO_FRAME_SAMPLES)
         self._send_rtp(
             self.audio_ssrc, OPUS_PAYLOAD_TYPE, self._audio_seq, self._audio_ts,
-            frame, marker=False,
+            frame, marker=False, audio=True,
         )
         self._audio_seq = (self._audio_seq + 1) & 0xFFFF
         self.audio_sent += 1
@@ -256,6 +286,16 @@ class Sender:
         # the protocol frame's headers should be visible too, but there is no
         # reason to parse them for this.
         plain_nals = split_annexb(annexb)
+        keyframe = any((nal[0] & 0x1F) == 5 for nal in plain_nals)
+        if self._awaiting_idr and not keyframe:
+            if time.monotonic() - self._awaiting_idr_since < IDR_WAIT_SECONDS:
+                # An earlier overrun dropped a frame this one references;
+                # sending it would only repaint garbage, so wait for the IDR
+                # we asked for.
+                self.queue_dropped += 1
+                return False
+            # The request did not produce one: resume rather than freeze.
+            self._awaiting_idr = False
         frame = encryptor.encrypt(
             dave_media.dave.MediaType.video, self.video_ssrc, annexb
         )
@@ -266,15 +306,30 @@ class Sender:
         if not nals:
             self.dropped += 1
             return False
+        packets = packetize_h264(nals)
+        # A keyframe resets the reference chain, so let it in even when the
+        # soft latency budget is exceeded; only the hard cap stops it.
+        limit = TX_QUEUE_MAX_PACKETS if keyframe else self._tx_queue_limit()
+        if len(self._tx_queue) + len(packets) > limit:
+            # The pacer is behind (the path is slower than the source).
+            # Dropping the whole frame keeps the stream decodable, unlike
+            # losing random packets mid-frame.
+            self.queue_dropped += 1
+            self._awaiting_idr = True
+            self._awaiting_idr_since = time.monotonic()
+            self._ask_for_keyframe()
+            return False
+        if keyframe:
+            self._awaiting_idr = False
         self._video_ts = self._map_timestamp("video", source_ts, VIDEO_FRAME_TICKS)
-        for payload, marker in packetize_h264(nals):
+        for payload, marker in packets:
             self._send_rtp(
                 self.video_ssrc, H264_PAYLOAD_TYPE, self._video_seq, self._video_ts,
                 payload, marker=marker,
             )
             self._video_seq = (self._video_seq + 1) & 0xFFFF
         self.video_sent += 1
-        if any((nal[0] & 0x1F) == 5 for nal in plain_nals):
+        if keyframe:
             self.keyframes_sent += 1
             if self.keyframes_sent == 1:
                 log.info("sender: first keyframe forwarded (%d B)", len(annexb))
@@ -284,10 +339,16 @@ class Sender:
     def status(self) -> str:
         return (
             f"{self.state}; audio {self.audio_sent}, video {self.video_sent} "
-            f"(keys {self.keyframes_sent}), dropped {self.dropped}, "
-            f"rtcp {self.rtcp_received}, pli {self.pli_requests}; "
-            f"voice {self.voice_state}, mic {self.mic_sent} "
-            f"(dropped {self.mic_dropped})"
+            f"(keys {self.keyframes_sent}), dropped {self.dropped + self.queue_dropped}, "
+            f"tx {self.bytes_sent // 1024} KiB "
+            f"({self._current_rate() / 1000:.0f} kbps, "
+            f"q {len(self._tx_queue) + len(self._tx_audio)}), "
+            f"loss {self.rr_fraction_lost * 100 // 255}%/"
+            f"{self.rr_cumulative_lost}, nack {self.nacks_received}, "
+            f"rtx {self.retransmits} (miss {self.retransmit_misses}), "
+            f"remb {self.remb_bps // 1000}k, rtcp {self.rtcp_received}, "
+            f"pli {self.pli_requests}; voice {self.voice_state}, "
+            f"mic {self.mic_sent} (dropped {self.mic_dropped})"
         )
 
     def stats(self) -> dict[str, Any]:
@@ -297,7 +358,17 @@ class Sender:
             "audio_sent": self.audio_sent,
             "video_sent": self.video_sent,
             "keyframes_sent": self.keyframes_sent,
-            "dropped": self.dropped,
+            "dropped": self.dropped + self.queue_dropped,
+            "bytes_sent": self.bytes_sent,
+            "packets_sent": self.packets_sent,
+            "tx_kbps": round(self._current_rate() / 1000),
+            "queue": len(self._tx_queue) + len(self._tx_audio),
+            "nacks": self.nacks_received,
+            "retransmits": self.retransmits,
+            "retransmit_misses": self.retransmit_misses,
+            "rr_fraction_lost": self.rr_fraction_lost,
+            "rr_cumulative_lost": self.rr_cumulative_lost,
+            "remb_bps": self.remb_bps,
             "pli": self.pli_requests,
             "voice_state": self.voice_state,
             "mic_ready": self.can_send_voice,
@@ -527,6 +598,10 @@ class Sender:
         if mode is None:
             raise SenderError(f"No supported transport mode in {ready.get('modes')}")
         ip, port = await self._discover(ready["ip"], ready["port"], ready["ssrc"])
+        # Paced egress: frames and RTX retransmissions both go through this.
+        writer = asyncio.create_task(self._stream_writer())
+        writer.add_done_callback(self._on_writer_done)
+        self._voice_tasks.append(writer)
 
         self.audio_ssrc = int(ready["ssrc"])
         if self.encryptor is not None:
@@ -556,8 +631,8 @@ class Sender:
             "streams": [{
                 "type": "video", "rid": "100", "ssrc": self.video_ssrc,
                 "active": True, "quality": 100, "rtx_ssrc": self.rtx_ssrc,
-                "max_bitrate": 3500000, "max_framerate": 30,
-                "max_resolution": {"type": "fixed", "width": 1280, "height": 720},
+                "max_bitrate": 8_000_000, "max_framerate": 60,
+                "max_resolution": {"type": "source", "width": 0, "height": 0},
             }],
         })
         # Reference streamers signal speaking on the stream socket before media.
@@ -841,18 +916,110 @@ class Sender:
         if self._udp_logged < 4:
             self._udp_logged += 1
             log.info("sender udp: RTCP type %d size %d", packet_type, len(data))
-        # Walk the compound RTCP packet: a viewer PLI (PSFB, FMT 1) means the
-        # viewer needs an IDR, which only A can produce.
+        # Walk the compound RTCP packet. RR and REMB quantify the egress path,
+        # NACKs tell us exactly which packets the SFU missed, and a viewer PLI
+        # (PSFB, FMT 1) means it needs an IDR, which only A can produce.
         pos = 0
         while pos + 4 <= len(data):
+            first = data[pos]
             sub_type = data[pos + 1]
+            if not 192 <= sub_type <= 223:
+                break
             length = int.from_bytes(data[pos + 2:pos + 4], "big")
-            if 192 <= sub_type <= 223 and sub_type == 206 and (data[pos] & 0x1F) == 1:
+            end = pos + 4 * (length + 1)
+            if end <= pos or end > len(data):
+                break
+            body = data[pos + 4:end]
+            fmt = first & 0x1F
+            if (sub_type, fmt) not in self._rtcp_seen:
+                self._rtcp_seen.add((sub_type, fmt))
+                log.info(
+                    "sender udp: RTCP type %d fmt %d size %d",
+                    sub_type, fmt, end - pos,
+                )
+            if sub_type == 206 and fmt == 1:
                 self.pli_requests += 1
                 self._ask_for_keyframe()
-            if length > 200:
-                break
-            pos += 4 * (length + 1)
+            elif sub_type == 206 and fmt == 15:
+                self._handle_remb(body)
+            elif sub_type == 205 and fmt == 1:
+                self._handle_nack(body)
+            elif sub_type == 201:
+                self._handle_report_block(body)
+            elif sub_type == 204 and fmt == 15:
+                # Old/non-standard REMB-as-APP encoding, if one shows up.
+                self._handle_remb(body, app=True)
+            pos = end
+
+    def _handle_nack(self, body: bytes) -> None:
+        if len(body) < 12:
+            return
+        media_ssrc = int.from_bytes(body[4:8], "big")
+        if media_ssrc != self.video_ssrc:
+            return
+        self.nacks_received += 1
+        packets: list[bytes] = []
+        for pos in range(8, len(body) - 3, 4):
+            pid = int.from_bytes(body[pos:pos + 2], "big")
+            bitmask = int.from_bytes(body[pos + 2:pos + 4], "big")
+            packet = self._retransmit(pid)
+            if packet is not None:
+                packets.append(packet)
+            for bit in range(16):
+                if bitmask & (1 << bit):
+                    packet = self._retransmit((pid + 1 + bit) & 0xFFFF)
+                    if packet is not None:
+                        packets.append(packet)
+        if packets:
+            # Jump ahead of queued media, but keep the requested order.
+            self._tx_queue.extendleft(reversed(packets))
+            self._tx_event.set()
+
+    def _retransmit(self, seq: int) -> bytes | None:
+        entry = self._video_rtx_cache.get(seq)
+        if entry is None:
+            self.retransmit_misses += 1
+            return None
+        timestamp, marker, payload = entry
+        rtx_seq = self._rtx_seq
+        self._rtx_seq = (self._rtx_seq + 1) & 0xFFFF
+        self.retransmits += 1
+        # RFC 4588: the RTX payload is the original sequence number followed
+        # by the original (already DAVE-encrypted) media payload.
+        return self._build_packet(
+            self.rtx_ssrc, RTX_PAYLOAD_TYPE, rtx_seq, timestamp,
+            struct.pack(">H", seq) + payload, marker=marker,
+        )
+
+    def _handle_report_block(self, body: bytes) -> None:
+        # RTCP RR: the sender SSRC, then one 24-byte block per media SSRC.
+        if len(body) < 4:
+            return
+        pos = 4
+        while pos + 24 <= len(body):
+            ssrc = int.from_bytes(body[pos:pos + 4], "big")
+            if ssrc == self.video_ssrc:
+                self.rr_fraction_lost = body[pos + 4]
+                self.rr_cumulative_lost = int.from_bytes(
+                    body[pos + 5:pos + 8], "big", signed=True
+                )
+            pos += 24
+
+    def _handle_remb(self, body: bytes, *, app: bool = False) -> None:
+        # REMB is PSFB FMT 15 (draft-alvestrand-rmcat-remb): the sender and
+        # media-source SSRCs precede the "REMB" name. Keep the APP variant
+        # just in case a server uses the older encoding.
+        base = 8 if app else 12
+        if len(body) < base + 4 or body[base - 4:base] != b"REMB":
+            return
+        exp = body[base + 1] >> 2
+        mantissa = (
+            ((body[base + 1] & 0x03) << 16) | (body[base + 2] << 8) | body[base + 3]
+        )
+        bitrate = mantissa << exp
+        if bitrate and abs(bitrate - self.remb_bps) > max(self.remb_bps * 0.1, 100_000):
+            log.info("sender: SFU bandwidth estimate %d kbps", bitrate // 1000)
+        self.remb_bps = bitrate
 
     def _ask_for_keyframe(self) -> None:
         now = time.monotonic()
@@ -941,6 +1108,11 @@ class Sender:
         elif op == 13:
             if self._dave is not None and d.get("user_id"):
                 self._dave.remove_recognized_user(d["user_id"])
+        elif op == 15 and not self._sink_wants_logged:
+            # The SFU's requested send quality. We forward A's encoder output
+            # unchanged, so this is diagnostic only.
+            self._sink_wants_logged = True
+            log.info("sender: SFU media sink wants %s", json.dumps(d)[:300])
         elif op == 21 and self._dave is not None:
             await self._dave_actions(self._dave.prepare_transition(
                 int(d.get("transition_id", 0)), int(d.get("protocol_version", 0))
@@ -1029,9 +1201,8 @@ class Sender:
             self._video_ts, self._video_ts_offset, self._video_src_ts = ts, offset, last
         return ts
 
-    def _send_rtp(self, ssrc: int, payload_type: int, seq: int, timestamp: int, payload: bytes, *, marker: bool) -> None:
-        if self._udp is None or self._udp.transport is None or self._crypto is None:
-            return
+    def _build_packet(self, ssrc: int, payload_type: int, seq: int, timestamp: int, payload: bytes, *, marker: bool) -> bytes:
+        assert self._crypto is not None
         header = struct.pack(
             ">BBHII",
             0x80,
@@ -1041,7 +1212,88 @@ class Sender:
             ssrc & 0xFFFFFFFF,
         )
         self._counter = (self._counter + 1) & 0xFFFFFFFF
-        packet = self._crypto.encrypt_packet(header, payload, self._counter)
+        return self._crypto.encrypt_packet(header, payload, self._counter)
+
+    def _send_rtp(self, ssrc: int, payload_type: int, seq: int, timestamp: int, payload: bytes, *, marker: bool, audio: bool = False) -> None:
+        if self._udp is None or self._udp.transport is None or self._crypto is None:
+            return
+        if ssrc == self.video_ssrc:
+            self._video_rtx_cache[seq] = (timestamp, marker, payload)
+            if len(self._video_rtx_cache) > RTX_CACHE_PACKETS:
+                self._video_rtx_cache.pop(next(iter(self._video_rtx_cache)))
+        packet = self._build_packet(
+            ssrc, payload_type, seq, timestamp, payload, marker=marker
+        )
+        # Audio is drained first so a video backlog cannot delay it.
+        queue = self._tx_audio if audio else self._tx_queue
+        queue.append(packet)
+        self._tx_event.set()
+
+    def _pacing_rate(self) -> float:
+        rate = float(PACING_BYTES_PER_SEC)
+        if self.remb_bps:
+            rate = min(rate, max(self.remb_bps / 8.0, PACING_MIN_BYTES_PER_SEC))
+        return rate
+
+    def _tx_queue_limit(self) -> int:
+        # About TX_QUEUE_MAX_SECONDS of paced output: overload drops whole
+        # frames instead of letting latency grow without bound.
+        paced = int(self._pacing_rate() * TX_QUEUE_MAX_SECONDS / MAX_RTP_PAYLOAD)
+        return min(TX_QUEUE_MAX_PACKETS, max(64, paced))
+
+    async def _stream_writer(self) -> None:
+        """Drain the egress queue at a paced rate instead of bursting frames."""
+        loop = asyncio.get_running_loop()
+        tokens = float(PACING_BURST_BYTES)
+        last = loop.time()
+        while True:
+            queue = self._tx_audio or self._tx_queue
+            if not queue:
+                self._tx_event.clear()
+                await self._tx_event.wait()
+                last = loop.time()
+                tokens = float(PACING_BURST_BYTES)
+                continue
+            now = loop.time()
+            rate = self._pacing_rate()
+            tokens = min(
+                float(PACING_BURST_BYTES), tokens + (now - last) * rate
+            )
+            last = now
+            packet = queue[0]
+            if tokens < len(packet):
+                await asyncio.sleep((len(packet) - tokens) / rate)
+                continue
+            queue.popleft()
+            tokens -= len(packet)
+            self._emit(packet)
+
+    def _on_writer_done(self, task: asyncio.Task) -> None:
+        if task.cancelled() or self._closing:
+            return
+        exc = task.exception()
+        if exc is not None:
+            log.error("sender: egress writer crashed: %s", exc)
+
+    def _emit(self, packet: bytes) -> None:
+        if self._udp is None or self._udp.transport is None:
+            return
         self._udp.transport.sendto(packet)
         self.packets_sent += 1
         self.bytes_sent += len(packet)
+        now = time.monotonic()
+        self._rate_window.append((now, len(packet)))
+        cutoff = now - RATE_WINDOW_SECONDS
+        while self._rate_window and self._rate_window[0][0] < cutoff:
+            self._rate_window.popleft()
+
+    def _current_rate(self) -> float:
+        """Recent egress rate in bits per second, over a short window."""
+        now = time.monotonic()
+        window = self._rate_window
+        while window and now - window[0][0] > RATE_WINDOW_SECONDS:
+            window.popleft()
+        if not window:
+            return 0.0
+        span = max(now - window[0][0], 0.5)
+        return sum(size for _, size in window) * 8.0 / span

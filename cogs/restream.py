@@ -220,6 +220,16 @@ class Restream(commands.Cog):
             if s.stream is not None:
                 lines.append(f"-# Region: `{s.stream.region}`")
             lines.append(f"-# Probe: `{s.media_status}`")
+            probe_stats = self.manager.probe_stats()
+            if probe_stats is not None:
+                lines.append(
+                    f"-# Source in: `video ok {probe_stats['video_ok']}/fail "
+                    f"{probe_stats['video_fail']}, lost {probe_stats['lost']}, "
+                    f"{probe_stats['in_kbps']} kbps, "
+                    f"{probe_stats['udp_bytes'] // 1024} KiB, "
+                    f"fb {probe_stats['feedback']}, "
+                    f"pli {probe_stats['pli']}`"
+                )
             sender_text = self.manager.sender_status
             if sender_text is not None:
                 lines.append(f"-# Sender: `{sender_text}`")

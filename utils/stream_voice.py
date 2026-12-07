@@ -6,6 +6,7 @@ import logging
 import random
 import struct
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any, Callable
 import aiohttp
@@ -47,6 +48,16 @@ KEYFRAME_REQUEST_INTERVAL = 2.0  # seconds between self-heal PLIs
 # stream voice socket does not always close when the stream stops.
 MEDIA_IDLE_TIMEOUT = 15.0
 
+# The watcher is a viewer of A's Go Live, and Go Live adapts its single encode
+# to the worst viewer's connection. A viewer that never reports anything can
+# drag the source encode down, so the probe behaves like the official client:
+# it asks for the best layer (op15) and sends RTCP receiver reports plus a
+# generous REMB estimate.
+FEEDBACK_INTERVAL = 1.0
+WANT_QUALITY = 100
+WANT_PIXELS = 1920 * 1080
+RECEIVE_BITRATE_BPS = 12_000_000
+
 # Binary DAVE opcodes. 21/22/24/23/31 travel as JSON, the rest as raw MLS.
 DAVE_OPS = {
     21: "prepare_transition", 22: "execute_transition", 23: "transition_ready",
@@ -76,6 +87,7 @@ class _Udp(asyncio.DatagramProtocol):
         self.bytes = 0
         self.rtcp = 0
         self.payload_types: dict[int, int] = {}
+        self._window: deque[tuple[float, int]] = deque()
 
     def connection_made(self, transport) -> None:
         self.transport = transport
@@ -93,10 +105,23 @@ class _Udp(asyncio.DatagramProtocol):
             return
         self.packets += 1
         self.bytes += len(data)
+        now = time.monotonic()
+        self._window.append((now, len(data)))
+        cutoff = now - 5.0
+        while self._window and self._window[0][0] < cutoff:
+            self._window.popleft()
         pt = data[1] & 0x7F
         self.payload_types[pt] = self.payload_types.get(pt, 0) + 1
         if self.on_media is not None:
             self.on_media(data)
+
+    def kbps(self) -> float:
+        """Inbound media rate in kbit/s over the last few seconds."""
+        if not self._window:
+            return 0.0
+        now = time.monotonic()
+        span = max(now - self._window[0][0], 0.5)
+        return sum(size for _, size in self._window) * 8.0 / span / 1000.0
 
 class StreamProbe:
     def __init__(self, info: StreamInfo, on_frame: Callable[[str, bytes, int], None] | None = None, *, idle_timeout: float | None = MEDIA_IDLE_TIMEOUT) -> None:
@@ -156,6 +181,12 @@ class StreamProbe:
         self._rtcp_counter = random.getrandbits(32)
         self._pli_sent = 0
         self._last_keyframe_request = 0.0
+        # Viewer feedback: sequence tracking for RR, plus the wants/REMB rate.
+        self._rtcp_last_seq: dict[int, int] = {}
+        self._rtcp_highest: dict[int, int] = {}
+        self._feedback_sent = 0
+        self._feedback_started = False
+        self._ssrc_info_logged = False
         self._dump_failures = 0
         self._dump_successes = 0
         self._video_frag_logged = 0
@@ -226,6 +257,8 @@ class StreamProbe:
                 f"audio={sd.get('audio_codec')} dave={sd.get('dave_protocol_version')}; listening"
             )
             self._note("got session description")
+            if self._self_ssrc:
+                self._tasks.append(asyncio.create_task(self._feedback_loop()))
 
             if listen is None:
                 await self._wait_for_end()
@@ -254,6 +287,7 @@ class StreamProbe:
         media = (
             f"udp {udp.packets} rtp / {udp.bytes // 1024} KiB, rtcp {udp.rtcp}, "
             f"rtx {self._rtx_packets}, pli {self._pli_sent}, "
+            f"feedback {self._feedback_sent}, "
             f"ignored {self._ignored_packets}, pt {udp.payload_types}"
             if udp else "udp not opened"
         )
@@ -288,6 +322,7 @@ class StreamProbe:
         )
 
     def stats(self) -> dict[str, Any]:
+        udp = self._udp
         return {
             "running": not self._done and self.close_code is None,
             "ratchet": bool(self._dave is not None and self._dave.has_ratchet),
@@ -295,9 +330,96 @@ class StreamProbe:
             "audio_fail": self._media_stats["audio"]["fail"],
             "video_ok": self._media_stats["video"]["ok"],
             "video_fail": self._media_stats["video"]["fail"],
+            "lost": self._video_incomplete,
+            "rtx": self._rtx_packets,
+            "udp_bytes": udp.bytes if udp else 0,
+            "in_kbps": round(udp.kbps()) if udp else 0,
             "pli": self._pli_sent,
+            "feedback": self._feedback_sent,
             "idle_expired": self.idle_expired,
         }
+
+    async def _feedback_loop(self) -> None:
+        while True:
+            if not self._closed_event.is_set():
+                try:
+                    await self._send_feedback()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    log.debug("stream voice: feedback failed: %s", type(e).__name__)
+            await asyncio.sleep(FEEDBACK_INTERVAL)
+
+    async def _send_feedback(self) -> None:
+        # Behave like the official viewer: request the best layer and report a
+        # healthy downlink. Without this, Go Live can treat the watcher as the
+        # worst viewer and lower the source encode for everyone.
+        if not self._video_ssrcs and not self._audio_ssrcs:
+            return
+        if not self._feedback_started and self._video_ssrcs:
+            self._feedback_started = True
+            self._note(
+                f"viewer feedback on: {len(self._video_ssrcs)} video, "
+                f"{len(self._audio_ssrcs)} audio ssrc(s)"
+            )
+        await self._send_wants()
+        self._send_rr()
+        self._send_remb()
+
+    async def _send_wants(self) -> None:
+        ssrcs = sorted(self._video_ssrcs)
+        if not ssrcs or self._ws is None or self._ws.closed:
+            return
+        wants: dict[str, Any] = {str(ssrc): WANT_QUALITY for ssrc in ssrcs}
+        wants["pixelCounts"] = {str(ssrc): float(WANT_PIXELS) for ssrc in ssrcs}
+        await self._send(15, wants)
+        self._feedback_sent += 1
+
+    def _send_rr(self) -> None:
+        ssrcs = sorted(self._audio_ssrcs | self._video_ssrcs)
+        if not ssrcs or not self._self_ssrc or self._crypto is None:
+            return
+        blocks = b"".join(
+            struct.pack(
+                ">IB3xIIII", ssrc, 0, self._rtcp_highest.get(ssrc, 0), 0, 0, 0
+            )
+            for ssrc in ssrcs
+        )
+        header = struct.pack(
+            ">BBHI", 0x80, 201, 1 + 6 * len(ssrcs), self._self_ssrc
+        )
+        self._send_rtcp(header, blocks)
+
+    def _send_remb(self) -> None:
+        ssrcs = sorted(self._video_ssrcs)
+        if not ssrcs or not self._self_ssrc or self._crypto is None:
+            return
+        exp = 0
+        mantissa = RECEIVE_BITRATE_BPS
+        while mantissa > 0x3FFFF:
+            mantissa >>= 1
+            exp += 1
+        body = (
+            struct.pack(">I", 0)  # media source SSRC: unused by REMB
+            + b"REMB"
+            + bytes([len(ssrcs)])
+            + bytes([(exp << 2) | ((mantissa >> 16) & 0x03)])
+            + struct.pack(">H", mantissa & 0xFFFF)
+            + b"".join(struct.pack(">I", ssrc) for ssrc in ssrcs)
+        )
+        # RTCP header + sender SSRC stay clear; the rest is transport-encrypted.
+        header = struct.pack(
+            ">BBHI", 0x8F, 206, 4 + len(ssrcs), self._self_ssrc
+        )
+        self._send_rtcp(header, body)
+
+    def _send_rtcp(self, header: bytes, body: bytes) -> None:
+        if self._crypto is None or self._udp is None or self._udp.transport is None:
+            return
+        self._rtcp_counter = (self._rtcp_counter + 1) & 0xFFFFFFFF
+        self._udp.transport.sendto(
+            self._crypto.encrypt_packet(header, body, self._rtcp_counter)
+        )
 
     def request_keyframe(self) -> bool:
         if self._crypto is None or self._udp is None or self._udp.transport is None:
@@ -520,6 +642,11 @@ class StreamProbe:
                 await self._send_actions(dave.on_welcome(transition_id, payload[2:]))
 
     def _note_ssrcs(self, d: dict) -> None:
+        if not self._ssrc_info_logged:
+            self._ssrc_info_logged = True
+            # The source's declared layers/limits; useful when the received
+            # bitrate is lower than expected.
+            self._note(f"stream definitions: {json.dumps(d)[:500]}")
         if d.get("audio_ssrc"):
             self._audio_ssrcs.add(int(d["audio_ssrc"]))
         video = d.get("video_ssrc")
@@ -547,6 +674,19 @@ class StreamProbe:
             f"({len(self._rtx_map)} mapped)"
         )
 
+    def _track_seq(self, ssrc: int, seq: int) -> None:
+        """Unwrap 16-bit RTP sequence numbers for receiver reports."""
+        last = self._rtcp_last_seq.get(ssrc)
+        if last is None:
+            self._rtcp_highest[ssrc] = seq
+        else:
+            delta = (seq - last) & 0xFFFF
+            if 0 < delta < 0x8000:
+                self._rtcp_highest[ssrc] = (
+                    self._rtcp_highest.get(ssrc, seq) + delta
+                ) & 0xFFFFFFFF
+        self._rtcp_last_seq[ssrc] = seq
+
     def _media_kind(self, packet: bytes) -> str:
         ssrc = struct.unpack(">I", packet[8:12])[0]
         if ssrc in self._video_ssrcs:
@@ -564,6 +704,8 @@ class StreamProbe:
         ssrc = int.from_bytes(packet[8:12], "big")
         pt = packet[1] & 0x7F
         is_rtx = ssrc in self._rtx_ssrcs
+        if not is_rtx:
+            self._track_seq(ssrc, int.from_bytes(packet[2:4], "big"))
         if is_rtx:
             self._rtx_packets += 1
             if ssrc not in self._rtx_map or pt != RTX_PT:
