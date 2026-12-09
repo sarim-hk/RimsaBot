@@ -7,6 +7,7 @@ services:
     # address it by service name (STATS_DB_HOST=mariadb). The actual network
     # name is set in the untracked .env file so deploys preserve it.
     networks:
+      - default
       - mariadb
     volumes:
       - ./config.json:/app/config.json:ro
