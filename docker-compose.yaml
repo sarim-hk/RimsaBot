@@ -3,5 +3,8 @@ services:
     build: .
     container_name: rimsabot
     restart: unless-stopped
+    # The bot reaches the host's MariaDB on 127.0.0.1 for viewer stats, and
+    # MariaDB can stay bound to loopback.
+    network_mode: host
     volumes:
       - ./config.json:/app/config.json:ro

@@ -23,4 +23,4 @@ jobs:
           SSH_USER: ${{ secrets.VPS_USER }}
           HOST: ${{ secrets.VPS_HOST }}
         run: |
-          ssh "$SSH_USER@$HOST" "cd /opt/stacks/rimsabot && git fetch origin release && git checkout release && git pull --ff-only origin release && docker compose up -d --build && docker image prune -f"
+          ssh "$SSH_USER@$HOST" "cd /opt/stacks/rimsabot && git fetch origin release && git checkout -f release && git reset --hard origin/release && docker compose up -d --build && docker image prune -f"
