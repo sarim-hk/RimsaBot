@@ -3,16 +3,14 @@ services:
     build: .
     container_name: rimsabot
     restart: unless-stopped
-    # MariaDB runs as a container. Join its user-defined Docker network and
-    # address it by service name (STATS_DB_HOST=mariadb). The actual network
-    # name is set in the untracked .env file so deploys preserve it.
+    # MariaDB runs as a container on the shared db-net; address it by its
+    # service name (STATS_DB_HOST=mariadb).
     networks:
       - default
-      - mariadb
+      - db-net
     volumes:
       - ./config.json:/app/config.json:ro
 
 networks:
-  mariadb:
+  db-net:
     external: true
-    name: ${MARIADB_NETWORK}
