@@ -144,7 +144,8 @@ class Restream(commands.Cog):
     async def stop(self, interaction: discord.Interaction):
         if self.manager.active is None:
             await interaction.response.send_message(
-                "No restream is running.", ephemeral=True
+                "No restream is running.",
+                ephemeral=True
             )
             return
         # Closing the accounts (ending the stream and leaving the channels)

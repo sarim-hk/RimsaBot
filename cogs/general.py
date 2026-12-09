@@ -13,7 +13,8 @@ class General(commands.Cog):
             raise RuntimeError("Bot user doesn't exist!")
         
         await interaction.response.send_message(
-            f"Pong! {self.bot.user.name}'s latency is {round(self.bot.latency * 1000)}ms."
+            f"Pong! {self.bot.user.name}'s latency is {round(self.bot.latency * 1000)}ms.",
+            ephemeral=True
         )
 
 async def setup(bot: RimsaBot):

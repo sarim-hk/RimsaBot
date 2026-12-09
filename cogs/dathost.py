@@ -16,7 +16,7 @@ class DatHost(commands.GroupCog, group_name="dathost"):
     @app_commands.default_permissions(manage_guild=True)
     @app_commands.checks.has_permissions(manage_guild=True)
     async def start_server(self, interaction: discord.Interaction):
-        await interaction.response.defer(thinking=True)
+        await interaction.response.defer(thinking=True, ephemeral=True)
         
         startserver_responsecode: int = await self.APIWrapper.start_server()
         if startserver_responsecode != 200:
@@ -37,7 +37,7 @@ class DatHost(commands.GroupCog, group_name="dathost"):
     @app_commands.default_permissions(manage_guild=True)
     @app_commands.checks.has_permissions(manage_guild=True)
     async def stop_server(self, interaction: discord.Interaction):
-        await interaction.response.defer(thinking=True)
+        await interaction.response.defer(thinking=True, ephemeral=True)
         
         stop_server_responsecode: int = await self.APIWrapper.stop_server()
         if stop_server_responsecode != 200:
@@ -48,7 +48,7 @@ class DatHost(commands.GroupCog, group_name="dathost"):
 
     @app_commands.command(name="check_server", description="Check the status of the DatHost server.")
     async def check_server(self, interaction: discord.Interaction):
-        await interaction.response.defer(thinking=True)
+        await interaction.response.defer(thinking=True, ephemeral=True)
                 
         result: dict[str, Any] = await self.APIWrapper.get_server_status()
 
