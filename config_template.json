@@ -6,5 +6,10 @@
     "DATHOST_PASSWORD": "",
     "DATHOST_SERVER_ID": "",
     "DATHOST_GUILD_ID": 0,
-    "RESTREAM_GUILD_ID": 0
+    "RESTREAM_GUILD_ID": 0,
+    "STATS_DB_HOST": "127.0.0.1",
+    "STATS_DB_PORT": 3306,
+    "STATS_DB_USER": "",
+    "STATS_DB_PASSWORD": "",
+    "STATS_DB_NAME": ""
 }

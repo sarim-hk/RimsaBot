@@ -7,7 +7,15 @@ if __name__ == "__main__":
         cfg = json.load(f)
     
     # might have to update this logic depending on what the config holds in future
-    optional = {"WATCHER_TOKEN", "SENDER_TOKEN"}
+    optional = {
+        "WATCHER_TOKEN",
+        "SENDER_TOKEN",
+        "STATS_DB_HOST",
+        "STATS_DB_PORT",
+        "STATS_DB_USER",
+        "STATS_DB_PASSWORD",
+        "STATS_DB_NAME",
+    }
     if any(not v for k, v in cfg.items() if k not in optional):
         raise RuntimeError("Missing or invalid config values!")
 

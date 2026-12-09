@@ -5,6 +5,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 from utils import voice_mix
+from utils.stats import RelayStats, StatsStore
 from utils.stream_voice import StreamProbe
 from utils.user_gateway import DEFAULT_GATEWAY_URL, GatewayError, StreamInfo, Watcher
 from utils.voice_probe import VoiceProbe
@@ -27,6 +28,7 @@ class RelaySession:
     media_status: str = "not started"  # milestone 3a probe result
     watcher_status: str = "attached"   # updated if the watcher ends before the probe
     voice_status: str = "not started"  # call-audio relay (voice channel A -> B)
+    stats: RelayStats | None = None    # viewer storage (never user-facing)
 
 class RelayManager:
     # How long the sender's Go Live may sit without a viewer after /restream.
@@ -34,10 +36,18 @@ class RelayManager:
     # Retry interval for RTCP PLI keyframe requests until one gets through.
     KEYFRAME_PLI_INTERVAL = 1.5
 
-    def __init__(self, watcher_token: str | None = None, sender_token: str | None = None, *, gateway_url: str = DEFAULT_GATEWAY_URL) -> None:
+    def __init__(
+        self,
+        watcher_token: str | None = None,
+        sender_token: str | None = None,
+        *,
+        gateway_url: str = DEFAULT_GATEWAY_URL,
+        stats: StatsStore | None = None,
+    ) -> None:
         self._watcher_token = watcher_token
         self._sender_token = sender_token
         self._gateway_url = gateway_url
+        self._stats = stats
         self._active: RelaySession | None = None
         self._watcher: Watcher | None = None
         self._probe: StreamProbe | None = None
@@ -94,16 +104,36 @@ class RelayManager:
         )
 
         sender = None
+        tracker = None
         if self._sender_token:
+            if self._stats is not None:
+                # Start recording before the sender's sockets connect: the
+                # first viewer can open the Go Live while start() is still
+                # finishing, and op11 arrives only once per connection.
+                tracker = self._stats.begin_relay(
+                    guild_id=guild_id,
+                    source_channel_id=source_channel_id,
+                    dest_channel_id=dest_channel_id,
+                    target_user_id=target_user_id,
+                    started_by=started_by,
+                )
+                session.stats = tracker
             sender = Sender(
                 self._sender_token,
                 guild_id=guild_id,
                 channel_id=dest_channel_id,
                 on_end=self._on_sender_ended,
+                on_stream_join=tracker.stream_join if tracker is not None else None,
+                on_stream_leave=tracker.stream_leave if tracker is not None else None,
+                on_call_join=tracker.call_join if tracker is not None else None,
+                on_call_leave=tracker.call_leave if tracker is not None else None,
             )
             try:
                 await sender.start()
             except SenderError as e:
+                if tracker is not None:
+                    tracker.abandon("sender failed to start")
+                    session.stats = None
                 await sender.close()
                 raise RelayError(f"Sender failed: {e}") from e
 
@@ -121,6 +151,8 @@ class RelayManager:
             # forever for an IDR.
             session.media_status = "waiting for the sender's Go Live to be opened"
             session.watcher_status = "waiting for the viewer"
+            if tracker is not None:
+                self._spawn(self._stats_heartbeat(session, tracker))
             self._spawn(self._watch_after_sender(session))
             return session
 
@@ -289,8 +321,25 @@ class RelayManager:
             # probe is done there is nothing left to observe.
             self._finish(session, session.watcher_status)
 
+    async def _stats_heartbeat(self, session: RelaySession, tracker: RelayStats) -> None:
+        # Crash recovery is only as good as the last heartbeat: a killed
+        # process should lose at most a minute, not the whole relay.
+        while self._active is session and not tracker.closed:
+            await asyncio.sleep(60)
+            if self._active is not session or tracker.closed:
+                return
+            tracker.heartbeat()
+
+    def _end_stats(self, session: RelaySession | None, reason: str) -> None:
+        if session is None:
+            return
+        tracker, session.stats = session.stats, None
+        if tracker is not None:
+            tracker.end(reason)
+
     async def stop(self) -> RelaySession | None:
         session, self._active = self._active, None
+        self._end_stats(session, "stopped")
         watcher, self._watcher = self._watcher, None
         probe, self._probe = self._probe, None
         sender, self._sender = self._sender, None
@@ -358,6 +407,7 @@ class RelayManager:
             return
         self.last_ended = (session, reason, time.time())
         self._active = None
+        self._end_stats(session, reason)
         probe, self._probe = self._probe, None
         watcher, self._watcher = self._watcher, None
         sender, self._sender = self._sender, None

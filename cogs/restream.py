@@ -1,8 +1,11 @@
+import asyncio
+
 import discord
 from discord import app_commands
 from discord.ext import commands
 from bot import RimsaBot
 from utils.relay import RelayError, RelayManager, RelaySession
+from utils.stats import StatsStore
 
 # Discord rejects messages above 2000 characters; status text includes the
 # probe summary, so clip defensively.
@@ -47,9 +50,12 @@ class Restream(commands.Cog):
     def __init__(self, bot: RimsaBot):
         self.bot = bot
         # Account tokens come from config.json (empty watcher = dry-run mode).
+        # Stats are storage-only: no command reads them.
+        self.stats = StatsStore.from_config(bot.cfg)
         self.manager = RelayManager(
             bot.cfg.get("WATCHER_TOKEN") or None,
             bot.cfg.get("SENDER_TOKEN") or None,
+            stats=self.stats,
         )
 
     @restream.command(name="start", description="Relay someone's stream into your voice channel.")
@@ -253,6 +259,9 @@ class Restream(commands.Cog):
 
     async def cog_unload(self):
         await self.manager.stop()
+        if self.stats is not None:
+            # The writer thread drains queued intervals; never block the loop.
+            await asyncio.to_thread(self.stats.close, 5.0)
 
 async def setup(bot: RimsaBot):
     restream_guild_decorator = app_commands.guilds(int(bot.cfg["RESTREAM_GUILD_ID"]))

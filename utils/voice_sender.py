@@ -124,7 +124,19 @@ def packetize_h264(nals: list[bytes], max_payload: int = MAX_RTP_PAYLOAD) -> lis
     return packets
 
 class Sender:
-    def __init__(self, token: str, *, guild_id: int, channel_id: int, gateway_url: str = DEFAULT_GATEWAY_URL, on_end: Callable[[str], None] | None = None) -> None:
+    def __init__(
+        self,
+        token: str,
+        *,
+        guild_id: int,
+        channel_id: int,
+        gateway_url: str = DEFAULT_GATEWAY_URL,
+        on_end: Callable[[str], None] | None = None,
+        on_stream_join: Callable[[list[int]], None] | None = None,
+        on_stream_leave: Callable[[int], None] | None = None,
+        on_call_join: Callable[[list[int]], None] | None = None,
+        on_call_leave: Callable[[int], None] | None = None,
+    ) -> None:
         self._token = clean_token(token)
         self._guild_id = int(guild_id)
         self._channel_id = int(channel_id)  # channel B
@@ -133,6 +145,13 @@ class Sender:
         # Set by the relay: called once if the media path dies on its own.
         self.on_end = on_end
         self._end_signalled = False
+        # Set by the relay: viewer presence from the two voice sockets. The
+        # stream socket sees Go Live viewers; the channel socket sees the
+        # voice call in B. These are storage-only, never user-facing.
+        self.on_stream_join = on_stream_join
+        self.on_stream_leave = on_stream_leave
+        self.on_call_join = on_call_join
+        self.on_call_leave = on_call_leave
 
         self._http: aiohttp.ClientSession | None = None
         self._ws: aiohttp.ClientWebSocketResponse | None = None
@@ -491,6 +510,32 @@ class Sender:
 
     def _note(self, event: str) -> None:
         log.info("sender gateway: %s", event)
+
+    def _notify_joins(self, callback: Callable[[list[int]], None] | None, user_ids) -> None:
+        if callback is None:
+            return
+        own = int(self.user_id) if self.user_id else None
+        found: list[int] = []
+        for raw in user_ids or ():
+            try:
+                uid = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if uid > 0 and uid != own:
+                found.append(uid)
+        if found:
+            callback(found)
+
+    def _notify_leave(self, callback: Callable[[int], None] | None, raw) -> None:
+        if callback is None:
+            return
+        try:
+            uid = int(raw)
+        except (TypeError, ValueError):
+            return
+        own = int(self.user_id) if self.user_id else None
+        if uid > 0 and uid != own:
+            callback(uid)
 
     async def _send(self, op: int, d: Any) -> None:
         assert self._ws is not None
@@ -851,10 +896,14 @@ class Sender:
         elif op == 4:
             await self._on_channel_session_description(d)
             self._resolve("channel_voice_session", d)
-        elif op == 11 and self._channel_dave is not None:
-            self._channel_dave.add_recognized_users(d.get("user_ids") or [])
-        elif op == 13 and self._channel_dave is not None and d.get("user_id"):
-            self._channel_dave.remove_recognized_user(d["user_id"])
+        elif op == 11:
+            if self._channel_dave is not None:
+                self._channel_dave.add_recognized_users(d.get("user_ids") or [])
+            self._notify_joins(self.on_call_join, d.get("user_ids"))
+        elif op == 13:
+            if self._channel_dave is not None and d.get("user_id"):
+                self._channel_dave.remove_recognized_user(d["user_id"])
+            self._notify_leave(self.on_call_leave, d.get("user_id"))
         elif op == 21 and self._channel_dave is not None:
             await self._channel_actions(self._channel_dave.prepare_transition(
                 int(d.get("transition_id", 0)), int(d.get("protocol_version", 0))
@@ -1105,9 +1154,11 @@ class Sender:
         elif op == 11:
             if self._dave is not None:
                 self._dave.add_recognized_users(d.get("user_ids") or [])
+            self._notify_joins(self.on_stream_join, d.get("user_ids"))
         elif op == 13:
             if self._dave is not None and d.get("user_id"):
                 self._dave.remove_recognized_user(d["user_id"])
+            self._notify_leave(self.on_stream_leave, d.get("user_id"))
         elif op == 15 and not self._sink_wants_logged:
             # The SFU's requested send quality. We forward A's encoder output
             # unchanged, so this is diagnostic only.
