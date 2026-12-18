@@ -13,6 +13,7 @@ from typing import Any, Callable
 import aiohttp
 from utils import dave_media
 from utils.dave_media import DaveState, TransportCrypto
+from utils.net import widen_udp_socket
 from utils.user_gateway import (
     BROWSER_USER_AGENT,
     DEFAULT_GATEWAY_URL,
@@ -70,6 +71,7 @@ class _Udp(asyncio.DatagramProtocol):
 
     def connection_made(self, transport) -> None:
         self.transport = transport
+        widen_udp_socket(transport)
 
     def datagram_received(self, data: bytes, addr) -> None:
         if not self.discovery.done() and len(data) >= 74 and data[:2] == b"\x00\x02":
@@ -212,8 +214,10 @@ class Sender:
         self.bytes_sent = 0
         self.dropped = 0
         self.rtcp_received = 0
+        self.rtcp_failures = 0
         self.pli_requests = 0
         self._udp_logged = 0
+        self._rtcp_failure_logged = 0
         # Egress path: paced queue, RTX recovery and the SFU's own feedback.
         self._tx_queue: deque[bytes] = deque()
         self._tx_audio: deque[bytes] = deque()
@@ -365,8 +369,9 @@ class Sender:
             f"loss {self.rr_fraction_lost * 100 // 255}%/"
             f"{self.rr_cumulative_lost}, nack {self.nacks_received}, "
             f"rtx {self.retransmits} (miss {self.retransmit_misses}), "
-            f"remb {self.remb_bps // 1000}k, rtcp {self.rtcp_received}, "
-            f"pli {self.pli_requests}; voice {self.voice_state}, "
+            f"remb {self.remb_bps // 1000}k, rtcp {self.rtcp_received} "
+            f"(fail {self.rtcp_failures}), pli {self.pli_requests}; "
+            f"voice {self.voice_state}, "
             f"mic {self.mic_sent} (dropped {self.mic_dropped})"
         )
 
@@ -388,6 +393,7 @@ class Sender:
             "rr_fraction_lost": self.rr_fraction_lost,
             "rr_cumulative_lost": self.rr_cumulative_lost,
             "remb_bps": self.remb_bps,
+            "rtcp_failures": self.rtcp_failures,
             "pli": self.pli_requests,
             "voice_state": self.voice_state,
             "mic_ready": self.can_send_voice,
@@ -507,6 +513,7 @@ class Sender:
             endpoint=server["endpoint"],
             token=server["token"],
         )
+        log.info("sender: stream region %s", self.target.region)
 
     def _note(self, event: str) -> None:
         log.info("sender gateway: %s", event)
@@ -965,20 +972,38 @@ class Sender:
         if self._udp_logged < 4:
             self._udp_logged += 1
             log.info("sender udp: RTCP type %d size %d", packet_type, len(data))
-        # Walk the compound RTCP packet. RR and REMB quantify the egress path,
-        # NACKs tell us exactly which packets the SFU missed, and a viewer PLI
-        # (PSFB, FMT 1) means it needs an IDR, which only A can produce.
+        # The SFU transport-encrypts RTCP feedback exactly like RTP: the clear
+        # RTCP header and sender SSRC are authenticated data and the body is
+        # ciphertext. Parsing the raw datagram reads random bytes as NACK
+        # sequence numbers and REMB bitrates, so decrypt before walking the
+        # compound packet. RR and REMB quantify the egress path, NACKs tell us
+        # which packets the SFU missed, and a viewer PLI (PSFB, FMT 1) means it
+        # needs an IDR, which only A can produce.
+        if self._crypto is None:
+            return
+        decrypted = self._crypto.decrypt_rtcp(data)
+        if decrypted is None:
+            self.rtcp_failures += 1
+            if self._rtcp_failure_logged < 4:
+                self._rtcp_failure_logged += 1
+                log.warning(
+                    "sender udp: could not decrypt RTCP type %d size %d",
+                    packet_type, len(data),
+                )
+            return
+        header, body = decrypted
+        plain = header + body
         pos = 0
-        while pos + 4 <= len(data):
-            first = data[pos]
-            sub_type = data[pos + 1]
+        while pos + 4 <= len(plain):
+            first = plain[pos]
+            sub_type = plain[pos + 1]
             if not 192 <= sub_type <= 223:
                 break
-            length = int.from_bytes(data[pos + 2:pos + 4], "big")
+            length = int.from_bytes(plain[pos + 2:pos + 4], "big")
             end = pos + 4 * (length + 1)
-            if end <= pos or end > len(data):
+            if end <= pos or end > len(plain):
                 break
-            body = data[pos + 4:end]
+            body = plain[pos + 4:end]
             fmt = first & 0x1F
             if (sub_type, fmt) not in self._rtcp_seen:
                 self._rtcp_seen.add((sub_type, fmt))
@@ -1028,11 +1053,15 @@ class Sender:
         entry = self._video_rtx_cache.get(seq)
         if entry is None:
             self.retransmit_misses += 1
+            if self.retransmit_misses == 1:
+                log.info("sender: RTX requested for uncached seq %d", seq)
             return None
         timestamp, marker, payload = entry
         rtx_seq = self._rtx_seq
         self._rtx_seq = (self._rtx_seq + 1) & 0xFFFF
         self.retransmits += 1
+        if self.retransmits == 1:
+            log.info("sender: first RTX retransmission (seq %d)", seq)
         # RFC 4588: the RTX payload is the original sequence number followed
         # by the original (already DAVE-encrypted) media payload.
         return self._build_packet(

@@ -128,6 +128,31 @@ class TransportCrypto:
         nonce = counter_bytes + self._nonce_tail
         return header + self._aead.encrypt(nonce, payload, header) + counter_bytes
 
+    def decrypt_rtcp(self, packet: bytes) -> tuple[bytes, bytes] | None:
+        """Decrypt a transport-encrypted RTCP packet.
+
+        Discord protects RTCP with the same rtpsize AEAD framing as RTP: the
+        clear prefix (the RTCP header and sender SSRC, 8 bytes) is the
+        associated data, the rest of the compound RTCP packet is ciphertext
+        followed by the 16-byte tag and the 4-byte nonce counter. The clear
+        prefix length is authenticated, so trying the 8-byte header first and
+        falling back to 4 bytes is unambiguous.
+        """
+        if len(packet) < 4 + 16 + 4:
+            return None
+        counter = packet[-4:]
+        nonce = counter + self._nonce_tail
+        for header_size in (8, 4):
+            if len(packet) < header_size + 16 + 4:
+                continue
+            header = packet[:header_size]
+            try:
+                body = self._aead.decrypt(nonce, packet[header_size:-4], header)
+            except InvalidTag:
+                continue
+            return header, body
+        return None
+
 @dataclass
 class DaveAction:
     op: int

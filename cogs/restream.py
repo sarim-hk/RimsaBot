@@ -235,6 +235,7 @@ class Restream(commands.Cog):
                     f"{probe_stats['in_kbps']} kbps, "
                     f"{probe_stats['udp_bytes'] // 1024} KiB, "
                     f"fb {probe_stats['feedback']}, "
+                    f"nack {probe_stats['nack_sent']}, "
                     f"pli {probe_stats['pli']}`"
                 )
             sender_text = self.manager.sender_status

@@ -19,6 +19,7 @@ from utils.dave_media import (
     frame_metadata,
     frame_nonce,
 )
+from utils.net import widen_udp_socket
 from utils.user_gateway import StreamInfo
 
 log = logging.getLogger(__name__)
@@ -55,7 +56,9 @@ MEDIA_IDLE_TIMEOUT = 15.0
 # generous REMB estimate.
 FEEDBACK_INTERVAL = 1.0
 WANT_QUALITY = 100
-WANT_PIXELS = 1920 * 1080
+# Report a full-screen 4K viewport: Go Live picks the best layer from the
+# viewer's pixel count, and a smaller value can make it lower the source.
+WANT_PIXELS = 3840 * 2160
 RECEIVE_BITRATE_BPS = 12_000_000
 
 # Binary DAVE opcodes. 21/22/24/23/31 travel as JSON, the rest as raw MLS.
@@ -91,6 +94,7 @@ class _Udp(asyncio.DatagramProtocol):
 
     def connection_made(self, transport) -> None:
         self.transport = transport
+        widen_udp_socket(transport)
 
     def datagram_received(self, data: bytes, addr) -> None:
         if not self.discovery.done() and len(data) >= 74 and data[:2] == b"\x00\x02":
@@ -186,6 +190,8 @@ class StreamProbe:
         self._rtcp_highest: dict[int, int] = {}
         self._feedback_sent = 0
         self._feedback_started = False
+        self._nack_sent = 0
+        self._op15_logged = False
         self._ssrc_info_logged = False
         self._dump_failures = 0
         self._dump_successes = 0
@@ -212,9 +218,10 @@ class StreamProbe:
                 log.warning("DAVE state unavailable: %s", type(e).__name__)
             else:
                 log.info(
-                    "stream voice: rtc server %s, rtc channel %s, dave group %s",
+                    "stream voice: rtc server %s, rtc channel %s, region %s, dave group %s",
                     info.rtc_server_id,
                     info.rtc_channel_id,
+                    info.region,
                     int(info.rtc_server_id) - 1,
                 )
 
@@ -286,7 +293,7 @@ class StreamProbe:
         udp = self._udp
         media = (
             f"udp {udp.packets} rtp / {udp.bytes // 1024} KiB, rtcp {udp.rtcp}, "
-            f"rtx {self._rtx_packets}, pli {self._pli_sent}, "
+            f"rtx {self._rtx_packets}, nack {self._nack_sent}, pli {self._pli_sent}, "
             f"feedback {self._feedback_sent}, "
             f"ignored {self._ignored_packets}, pt {udp.payload_types}"
             if udp else "udp not opened"
@@ -332,6 +339,7 @@ class StreamProbe:
             "video_fail": self._media_stats["video"]["fail"],
             "lost": self._video_incomplete,
             "rtx": self._rtx_packets,
+            "nack_sent": self._nack_sent,
             "udp_bytes": udp.bytes if udp else 0,
             "in_kbps": round(udp.kbps()) if udp else 0,
             "pli": self._pli_sent,
@@ -371,6 +379,7 @@ class StreamProbe:
         if not ssrcs or self._ws is None or self._ws.closed:
             return
         wants: dict[str, Any] = {str(ssrc): WANT_QUALITY for ssrc in ssrcs}
+        wants["any"] = WANT_QUALITY
         wants["pixelCounts"] = {str(ssrc): float(WANT_PIXELS) for ssrc in ssrcs}
         await self._send(15, wants)
         self._feedback_sent += 1
@@ -441,6 +450,40 @@ class StreamProbe:
             self._pli_sent += 1
             self._note(f"requested keyframe (PLI) for {sent} video ssrc(s)")
         return bool(sent)
+
+    def _send_nack(self, ssrc: int, seqs: list[int]) -> None:
+        """Ask the SFU to retransmit missing video packets via RTX."""
+        if self._crypto is None or self._udp is None or self._udp.transport is None:
+            return
+        if not self._self_ssrc or not seqs:
+            return
+        missing = sorted({seq & 0xFFFF for seq in seqs})
+        pairs: list[bytes] = []
+        i = 0
+        while i < len(missing) and len(pairs) < 32:
+            pid = missing[i]
+            mask = 0
+            j = i + 1
+            while j < len(missing):
+                delta = (missing[j] - pid) & 0xFFFF
+                if 1 <= delta <= 16:
+                    mask |= 1 << (delta - 1)
+                    j += 1
+                else:
+                    break
+            pairs.append(struct.pack(">HH", pid, mask))
+            i = j
+        if not pairs:
+            return
+        # RTPFB FMT 1 NACK: sender SSRC (in the header), media SSRC, then
+        # (PID, BLP) pairs. The length field counts 32-bit words after the
+        # RTCP header: 2 (media SSRC) + one word per FCI pair.
+        header = struct.pack(
+            ">BBHI", 0x81, 205, 2 + len(pairs), self._self_ssrc
+        )
+        body = struct.pack(">I", ssrc) + b"".join(pairs)
+        self._send_rtcp(header, body)
+        self._nack_sent += 1
 
     async def close(self) -> None:
         self._closed = True
@@ -597,6 +640,9 @@ class StreamProbe:
         elif op == 13:  # client disconnect
             if self._dave is not None and isinstance(d, dict) and d.get("user_id"):
                 self._dave.remove_recognized_user(d["user_id"])
+        elif op == 15 and not self._op15_logged:
+            self._op15_logged = True
+            self._note(f"op15: {json.dumps(d)[:200]}")
         elif op == 21 and self._dave is not None and isinstance(d, dict):
             await self._send_actions(self._dave.prepare_transition(
                 int(d.get("transition_id", 0)), int(d.get("protocol_version", 0))
@@ -806,11 +852,15 @@ class StreamProbe:
             return items
         return [(True, payload)]  # single NAL unit
 
-    VIDEO_REASSEMBLY_GRACE = 0.04  # seconds to wait for RTX after a marker
+    VIDEO_REASSEMBLY_GRACE = 0.15  # seconds to wait for NACK/RTX after a gap
 
     def _on_video_fragment(self, ssrc: int, timestamp: int, seq: int, payload: bytes, marker: bool, via_rtx: bool = False, extension_bytes: int = 0, header: bytes = b"") -> None:
         buffer = self._video_buffers.get(ssrc)
         if buffer is not None and buffer["ts"] != timestamp:
+            if 0 < ((buffer["ts"] - timestamp) & 0xFFFFFFFF) < 0x80000000:
+                # A late RTX packet for an older frame; keep assembling the
+                # current one instead of finalizing it early.
+                return
             self._finalize_video_frame(ssrc)
             buffer = None
         if buffer is None:
@@ -842,9 +892,29 @@ class StreamProbe:
                 "timer": None,
                 "size": 0,
                 "start_gap": start_gap,
+                "highest": seq,
+                "nacked": set(),
             }
+            if start_gap:
+                missing = [(first + k) & 0xFFFF for k in range(start_gap)]
+                buffer["nacked"].update(missing)
+                self._send_nack(ssrc, missing)
         if seq in buffer["packets"]:
             return  # duplicate: primary vs RTX or repeated retransmit
+        highest = buffer.get("highest")
+        if highest is not None:
+            delta = (seq - highest) & 0xFFFF
+            if 0 < delta < 0x8000:
+                if delta > 1:
+                    missing = [
+                        (highest + 1 + k) & 0xFFFF
+                        for k in range(delta - 1)
+                        if (highest + 1 + k) & 0xFFFF not in buffer["nacked"]
+                    ]
+                    if missing:
+                        buffer["nacked"].update(missing)
+                        self._send_nack(ssrc, missing)
+                buffer["highest"] = seq
         buffer["packets"][seq] = payload
         if header:
             buffer["headers"][seq] = header
@@ -869,12 +939,26 @@ class StreamProbe:
             if self._video_frame_complete(buffer):
                 self._finalize_video_frame(ssrc)
                 return
+            first = buffer["first_seq"]
+            count = ((seq - first) & 0xFFFF) + 1
+            missing = []
+            for k in range(count):
+                candidate = (first + k) & 0xFFFF
+                if candidate not in buffer["packets"] and candidate not in buffer["nacked"]:
+                    missing.append(candidate)
+            if missing:
+                buffer["nacked"].update(missing)
+                self._send_nack(ssrc, missing)
             # Wait briefly for missing fragments to arrive via RTX.
             if buffer["timer"] is not None:
                 buffer["timer"].cancel()
             buffer["timer"] = asyncio.get_running_loop().call_later(
                 self.VIDEO_REASSEMBLY_GRACE, self._finalize_scheduled, ssrc
             )
+        elif buffer["marker_seq"] is not None and self._video_frame_complete(buffer):
+            # An RTX fragment filled the last hole after the marker arrived.
+            self._finalize_video_frame(ssrc)
+            return
         if buffer["size"] > self.MAX_VIDEO_FRAME_BYTES:
             if buffer["timer"] is not None:
                 buffer["timer"].cancel()

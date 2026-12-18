@@ -9,6 +9,7 @@ from typing import Any, Callable
 import aiohttp
 from utils import dave_media
 from utils.dave_media import DaveAction, DaveState, TransportCrypto
+from utils.net import widen_udp_socket
 from utils.stream_voice import (
     AUDIO_PT,
     DAVE_OPS,
@@ -39,6 +40,7 @@ class _Udp(asyncio.DatagramProtocol):
 
     def connection_made(self, transport) -> None:
         self.transport = transport
+        widen_udp_socket(transport)
 
     def datagram_received(self, data: bytes, addr) -> None:
         if not self.discovery.done() and len(data) >= 74 and data[:2] == b"\x00\x02":
