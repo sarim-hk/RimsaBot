@@ -174,11 +174,6 @@ class StreamProbe:
         # Video arrives as RTP fragments; reassemble per SSRC/timestamp and
         # decrypt only complete frames (marker bit = last packet).
         self._video_buffers: dict[int, dict] = {}
-        # Frames that ended but may still get their lost tail via NACK/RTX;
-        # they stay here for the grace window instead of being finalized as
-        # soon as the next frame's timestamp arrives.
-        self._video_retiring: dict[int, list[dict]] = {}
-        self._video_ready: dict[int, list[dict]] = {}
         self._video_last_ts: dict[int, int] = {}
         self._video_next_seq: dict[int, int] = {}
         self._video_fragments = 0
@@ -503,14 +498,7 @@ class StreamProbe:
             timer = buffer.get("timer")
             if timer is not None:
                 timer.cancel()
-        for buffers in self._video_retiring.values():
-            for buffer in buffers:
-                timer = buffer.get("timer")
-                if timer is not None:
-                    timer.cancel()
         self._video_buffers.clear()
-        self._video_retiring.clear()
-        self._video_ready.clear()
         if self._udp and self._udp.transport:
             self._udp.transport.close()
         if self._ws is not None and not self._ws.closed:
@@ -864,26 +852,58 @@ class StreamProbe:
             return items
         return [(True, payload)]  # single NAL unit
 
-    VIDEO_REASSEMBLY_GRACE = 0.25  # seconds to wait for NACK/RTX after a gap
+    VIDEO_REASSEMBLY_GRACE = 0.15  # seconds to wait for NACK/RTX after a gap
 
-    @staticmethod
-    def _ts_older(a: int, b: int) -> bool:
-        """True when RTP timestamp a is older than b (mod 2**32)."""
-        return 0 < ((b - a) & 0xFFFFFFFF) < 0x80000000
-
-    def _retiring_for(self, ssrc: int, timestamp: int) -> dict | None:
-        for buffer in self._video_retiring.get(ssrc, ()):
-            if buffer["ts"] == timestamp:
-                return buffer
-        return None
-
-    def _store_fragment(
-        self, ssrc: int, buffer: dict, seq: int, payload: bytes, marker: bool,
-        via_rtx: bool, extension_bytes: int, header: bytes,
-    ) -> None:
-        # A late/RTX fragment can arrive before the frame's first received seq;
-        # extend the range backwards so it is not ignored at reassembly.
+    def _on_video_fragment(self, ssrc: int, timestamp: int, seq: int, payload: bytes, marker: bool, via_rtx: bool = False, extension_bytes: int = 0, header: bytes = b"") -> None:
+        buffer = self._video_buffers.get(ssrc)
+        if buffer is not None and buffer["ts"] != timestamp:
+            if 0 < ((buffer["ts"] - timestamp) & 0xFFFFFFFF) < 0x80000000:
+                # A late RTX packet for an older frame; keep assembling the
+                # current one instead of finalizing it early.
+                return
+            self._finalize_video_frame(ssrc)
+            buffer = None
+        if buffer is None:
+            last = self._video_last_ts.get(ssrc)
+            if last is not None:
+                # Late retransmit for a frame already handed to DAVE.
+                if (last - timestamp) & 0xFFFFFFFF < 0x80000000:
+                    return
+            # If this is not the sequence number expected after the previous
+            # frame, the frame's first packets are missing. Anchor the frame
+            # at the expected start so the gap is visible, RTX can fill it,
+            # and a still-incomplete frame is dropped instead of decrypted.
+            expected = self._video_next_seq.get(ssrc)
+            start_gap = 0
+            first = seq
+            if expected is not None:
+                distance = (seq - expected) & 0xFFFF
+                if 0 < distance < 0x8000:
+                    start_gap = distance
+                    first = expected
+            buffer = self._video_buffers[ssrc] = {
+                "ts": timestamp,
+                "packets": {},
+                "headers": {},
+                "rtx": set(),
+                "flags": {},
+                "first_seq": first,
+                "marker_seq": None,
+                "timer": None,
+                "size": 0,
+                "start_gap": start_gap,
+                "highest": seq,
+                "nacked": set(),
+            }
+            if start_gap:
+                missing = [(first + k) & 0xFFFF for k in range(start_gap)]
+                buffer["nacked"].update(missing)
+                self._send_nack(ssrc, missing)
+        if seq in buffer["packets"]:
+            return  # duplicate: primary vs RTX or repeated retransmit
         if 0 < ((buffer["first_seq"] - seq) & 0xFFFF) < 0x8000:
+            # An out-of-order/RTX fragment arrived before the first received
+            # sequence of the frame; extend the range so reassembly keeps it.
             buffer["first_seq"] = seq
         highest = buffer.get("highest")
         if highest is not None:
@@ -918,222 +938,38 @@ class StreamProbe:
                 f"video frag: ssrc {ssrc} seq {seq} nal {payload[0] & 0x1F} "
                 f"bytes {len(payload)} marker {int(marker)}"
             )
-
-    def _mark_marker(self, ssrc: int, buffer: dict, seq: int) -> None:
-        buffer["marker_seq"] = seq
-        if self._video_buffers.get(ssrc) is buffer:
-            self._video_next_seq[ssrc] = (seq + 1) & 0xFFFF
-        if self._video_frame_complete(buffer):
-            self._complete_buffer(ssrc, buffer)
-            return
-        first = buffer["first_seq"]
-        count = ((seq - first) & 0xFFFF) + 1
-        missing = []
-        for k in range(count):
-            candidate = (first + k) & 0xFFFF
-            if candidate not in buffer["packets"]:
-                missing.append(candidate)
-        if missing:
-            # Re-send even previously NACKed seqs: the first NACK itself can
-            # be lost on a long path.
-            buffer["nacked"].update(missing)
-            self._send_nack(ssrc, missing)
-        timer = buffer.get("timer")
-        if timer is not None:
-            timer.cancel()
-        buffer["timer"] = asyncio.get_running_loop().call_later(
-            self.VIDEO_REASSEMBLY_GRACE, self._buffer_timer_fired, ssrc, buffer
-        )
-
-    def _retire_active(self, ssrc: int, buffer: dict, new_seq: int) -> None:
-        """The next frame's timestamp arrived before this one finished."""
-        if self._video_buffers.get(ssrc) is buffer:
-            self._video_buffers.pop(ssrc, None)
-        if buffer.get("done"):
-            return
-        if buffer["marker_seq"] is None:
-            highest = buffer.get("highest")
-            if highest is not None:
-                start = (highest + 1) & 0xFFFF
-                gap = (new_seq - start) & 0xFFFF
-                if 0 < gap < 0x8000:
-                    missing = [
-                        (start + k) & 0xFFFF for k in range(gap)
-                        if (start + k) & 0xFFFF not in buffer["packets"]
-                        and (start + k) & 0xFFFF not in buffer["nacked"]
-                    ]
-                    if missing:
-                        buffer["nacked"].update(missing)
-                        self._send_nack(ssrc, missing)
-            self._video_next_seq[ssrc] = new_seq & 0xFFFF
-        else:
-            first = buffer["first_seq"]
-            count = ((buffer["marker_seq"] - first) & 0xFFFF) + 1
-            missing = [
-                (first + k) & 0xFFFF for k in range(count)
-                if (first + k) & 0xFFFF not in buffer["packets"]
-            ]
-            if missing:
-                buffer["nacked"].update(missing)
-                self._send_nack(ssrc, missing)
-            self._video_next_seq[ssrc] = (buffer["marker_seq"] + 1) & 0xFFFF
-        timer = buffer.get("timer")
-        if timer is not None:
-            timer.cancel()
-        buffer["timer"] = asyncio.get_running_loop().call_later(
-            self.VIDEO_REASSEMBLY_GRACE, self._buffer_timer_fired, ssrc, buffer
-        )
-        self._video_retiring.setdefault(ssrc, []).append(buffer)
-
-    def _drop_buffer(self, ssrc: int, buffer: dict) -> None:
-        if buffer.get("done"):
-            return
-        buffer["done"] = True
-        if self._video_buffers.get(ssrc) is buffer:
-            self._video_buffers.pop(ssrc, None)
-        retiring = self._video_retiring.get(ssrc)
-        if retiring is not None:
-            try:
-                retiring.remove(buffer)
-            except ValueError:
-                pass
-            if not retiring:
-                self._video_retiring.pop(ssrc, None)
-        timer = buffer.get("timer")
-        if timer is not None:
-            buffer["timer"] = None
-            timer.cancel()
-        self._video_incomplete += 1
-        self._maybe_request_keyframe()
-        self._drain_video(ssrc)
-
-    def _check_buffer_size(self, ssrc: int, buffer: dict) -> None:
-        if buffer["size"] > self.MAX_VIDEO_FRAME_BYTES:
-            self._drop_buffer(ssrc, buffer)
-
-    def _buffer_timer_fired(self, ssrc: int, buffer: dict) -> None:
-        if buffer.get("done"):
-            return
-        if (
-            self._video_buffers.get(ssrc) is buffer
-            or buffer in self._video_retiring.get(ssrc, ())
-        ):
-            self._complete_buffer(ssrc, buffer)
-
-    def _complete_buffer(self, ssrc: int, buffer: dict) -> None:
-        if buffer.get("done"):
-            return
-        buffer["done"] = True
-        if self._video_buffers.get(ssrc) is buffer:
-            self._video_buffers.pop(ssrc, None)
-        retiring = self._video_retiring.get(ssrc)
-        if retiring is not None:
-            try:
-                retiring.remove(buffer)
-            except ValueError:
-                pass
-            if not retiring:
-                self._video_retiring.pop(ssrc, None)
-        timer = buffer.get("timer")
-        if timer is not None:
-            buffer["timer"] = None
-            timer.cancel()
-        ready = self._video_ready.setdefault(ssrc, [])
-        index = 0
-        while index < len(ready) and self._ts_older(ready[index]["ts"], buffer["ts"]):
-            index += 1
-        ready.insert(index, buffer)
-        self._drain_video(ssrc)
-
-    def _drain_video(self, ssrc: int) -> None:
-        ready = self._video_ready.get(ssrc)
-        if not ready:
-            return
-        retiring = self._video_retiring.get(ssrc) or []
-        while ready:
-            if retiring and self._ts_older(retiring[0]["ts"], ready[0]["ts"]):
-                break
-            self._emit_video_buffer(ssrc, ready.pop(0))
-        if not ready:
-            self._video_ready.pop(ssrc, None)
-
-    def _on_video_fragment(self, ssrc: int, timestamp: int, seq: int, payload: bytes, marker: bool, via_rtx: bool = False, extension_bytes: int = 0, header: bytes = b"") -> None:
-        # Late fragment/RTX for a frame waiting out its grace window.
-        retiring = self._retiring_for(ssrc, timestamp)
-        if retiring is not None:
-            if seq in retiring["packets"]:
-                return
-            self._store_fragment(
-                ssrc, retiring, seq, payload, marker, via_rtx, extension_bytes, header
-            )
-            if marker:
-                self._mark_marker(ssrc, retiring, seq)
-            elif retiring["marker_seq"] is not None and self._video_frame_complete(retiring):
-                self._complete_buffer(ssrc, retiring)
-            self._check_buffer_size(ssrc, retiring)
-            return
-        buffer = self._video_buffers.get(ssrc)
-        if buffer is not None and buffer["ts"] != timestamp:
-            if self._ts_older(timestamp, buffer["ts"]):
-                # Late packet for a frame older than the active one.
-                return
-            self._retire_active(ssrc, buffer, seq)
-            buffer = None
-        if buffer is None:
-            last = self._video_last_ts.get(ssrc)
-            if last is not None and not self._ts_older(last, timestamp):
-                # Late retransmit for a frame already handed to DAVE.
-                return
-            # If this is not the sequence number expected after the previous
-            # frame, the frame's first packets are missing. Anchor the frame
-            # at the expected start so the gap is visible, RTX can fill it,
-            # and a still-incomplete frame is dropped instead of decrypted.
-            expected = self._video_next_seq.get(ssrc)
-            start_gap = 0
-            first = seq
-            if expected is not None:
-                distance = (seq - expected) & 0xFFFF
-                if 0 < distance < 0x8000:
-                    start_gap = distance
-                    first = expected
-            buffer = self._video_buffers[ssrc] = {
-                "ts": timestamp,
-                "packets": {},
-                "headers": {},
-                "rtx": set(),
-                "flags": {},
-                "first_seq": first,
-                "marker_seq": None,
-                "timer": None,
-                "size": 0,
-                "start_gap": start_gap,
-                "highest": seq,
-                "nacked": set(),
-                "done": False,
-            }
-            if start_gap:
-                missing = [(first + k) & 0xFFFF for k in range(start_gap)]
-                buffer["nacked"].update(missing)
-                self._send_nack(ssrc, missing)
-            self._store_fragment(
-                ssrc, buffer, seq, payload, marker, via_rtx, extension_bytes, header
-            )
-            if marker:
-                self._mark_marker(ssrc, buffer, seq)
-            self._check_buffer_size(ssrc, buffer)
-            return
-        if seq in buffer["packets"]:
-            return  # duplicate: primary vs RTX or repeated retransmit
-        self._store_fragment(
-            ssrc, buffer, seq, payload, marker, via_rtx, extension_bytes, header
-        )
         if marker:
-            self._mark_marker(ssrc, buffer, seq)
+            buffer["marker_seq"] = seq
+            if self._video_frame_complete(buffer):
+                self._finalize_video_frame(ssrc)
+                return
+            first = buffer["first_seq"]
+            count = ((seq - first) & 0xFFFF) + 1
+            missing = []
+            for k in range(count):
+                candidate = (first + k) & 0xFFFF
+                if candidate not in buffer["packets"]:
+                    missing.append(candidate)
+            if missing:
+                # Include previously NACKed seqs too: the first NACK itself
+                # can be lost on a long path.
+                buffer["nacked"].update(missing)
+                self._send_nack(ssrc, missing)
+            # Wait briefly for missing fragments to arrive via RTX.
+            if buffer["timer"] is not None:
+                buffer["timer"].cancel()
+            buffer["timer"] = asyncio.get_running_loop().call_later(
+                self.VIDEO_REASSEMBLY_GRACE, self._finalize_scheduled, ssrc
+            )
         elif buffer["marker_seq"] is not None and self._video_frame_complete(buffer):
             # An RTX fragment filled the last hole after the marker arrived.
-            self._complete_buffer(ssrc, buffer)
+            self._finalize_video_frame(ssrc)
             return
-        self._check_buffer_size(ssrc, buffer)
+        if buffer["size"] > self.MAX_VIDEO_FRAME_BYTES:
+            if buffer["timer"] is not None:
+                buffer["timer"].cancel()
+            self._video_buffers.pop(ssrc, None)
+            self._video_incomplete += 1
 
     @staticmethod
     def _video_frame_range(buffer: dict) -> tuple[int, int] | None:
@@ -1153,25 +989,39 @@ class StreamProbe:
         )
         return present >= count
 
-    def _emit_video_buffer(self, ssrc: int, buffer: dict) -> None:
+    def _finalize_scheduled(self, ssrc: int) -> None:
+        self._finalize_video_frame(ssrc)
+
+    def _finalize_video_frame(self, ssrc: int) -> None:
+        buffer = self._video_buffers.pop(ssrc, None)
+        if buffer is None:
+            return
+        timer = buffer.get("timer")
+        if timer is not None:
+            timer.cancel()
         self._video_last_ts[ssrc] = buffer["ts"]
+        if buffer["marker_seq"] is not None:
+            self._video_next_seq[ssrc] = (buffer["marker_seq"] + 1) & 0xFFFF
         packets = buffer["packets"]
         if not packets:
             self._video_incomplete += 1
-            self._maybe_request_keyframe()
             return
         first = buffer["first_seq"]
         frame_range = self._video_frame_range(buffer)
         if frame_range is None:
-            # The marker packet (the frame's tail) never arrived.
+            # The marker packet (the frame's tail) never arrived before the
+            # next frame started; drop it without stalling the stream. Clear
+            # the expected-sequence anchor so the next frame starts at its own
+            # first received sequence instead of inheriting this gap.
             self._video_incomplete += 1
+            self._video_next_seq.pop(ssrc, None)
             self._maybe_request_keyframe()
             return
         _, count = frame_range
         order = [seq for seq in packets if ((seq - first) & 0xFFFF) < count]
         if len(order) < count:
-            # Still missing a fragment after the grace window: drop it
-            # rather than feed a corrupt frame to DAVE.
+            # Still missing a fragment: drop it rather than feed a corrupt
+            # frame to DAVE.
             self._video_incomplete += 1
             self._maybe_request_keyframe()
             return
