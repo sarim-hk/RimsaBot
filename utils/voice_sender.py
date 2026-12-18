@@ -41,7 +41,10 @@ SILENCE_BYTES = 3
 # motion frames and IDRs are bursts that the SFU drops pieces of. The writer
 # task drains the queue through a token bucket instead.
 PACING_BYTES_PER_SEC = 2_000_000  # 16 Mbit/s ceiling
-PACING_MIN_BYTES_PER_SEC = 125_000  # 1 Mbit/s floor when honouring REMB
+# Never pace below 8 Mbit/s: Go Live sources here average ~1.5 Mbit/s, and a
+# low SFU REMB estimate that slows the pacer below the source rate makes whole
+# frames drop and the viewer jump. The egress path has NACK/RTX for real loss.
+PACING_MIN_BYTES_PER_SEC = 1_000_000  # 8 Mbit/s floor when honouring REMB
 PACING_BURST_BYTES = 32_000  # tokens accumulated for an instant burst
 TX_QUEUE_MAX_PACKETS = 2048  # hard cap; the soft cap follows the pacing rate
 TX_QUEUE_MAX_SECONDS = 0.5  # overload drops frames instead of growing latency
@@ -338,6 +341,16 @@ class Sender:
             # Dropping the whole frame keeps the stream decodable, unlike
             # losing random packets mid-frame.
             self.queue_dropped += 1
+            if self.queue_dropped <= 5 or self.queue_dropped % 100 == 0:
+                log.info(
+                    "sender: queue overrun, dropping frame (total %d, q %d, "
+                    "limit %d, rate %.0f kbps, awaiting_idr %s)",
+                    self.queue_dropped,
+                    len(self._tx_queue),
+                    limit,
+                    self._pacing_rate() * 8 / 1000,
+                    self._awaiting_idr,
+                )
             self._awaiting_idr = True
             self._awaiting_idr_since = time.monotonic()
             self._ask_for_keyframe()
@@ -356,6 +369,11 @@ class Sender:
             self.keyframes_sent += 1
             if self.keyframes_sent == 1:
                 log.info("sender: first keyframe forwarded (%d B)", len(annexb))
+            else:
+                log.info(
+                    "sender: keyframe forwarded (%d B, #%d)",
+                    len(annexb), self.keyframes_sent,
+                )
         self.state = "relaying"
         return True
 
@@ -654,6 +672,7 @@ class Sender:
         writer = asyncio.create_task(self._stream_writer())
         writer.add_done_callback(self._on_writer_done)
         self._voice_tasks.append(writer)
+        self._voice_tasks.append(asyncio.create_task(self._status_loop()))
 
         self.audio_ssrc = int(ready["ssrc"])
         if self.encryptor is not None:
@@ -1095,8 +1114,11 @@ class Sender:
             ((body[base + 1] & 0x03) << 16) | (body[base + 2] << 8) | body[base + 3]
         )
         bitrate = mantissa << exp
-        if bitrate and abs(bitrate - self.remb_bps) > max(self.remb_bps * 0.1, 100_000):
-            log.info("sender: SFU bandwidth estimate %d kbps", bitrate // 1000)
+        if bitrate != self.remb_bps:
+            log.info(
+                "sender: SFU bandwidth estimate %d kbps (was %d)",
+                bitrate // 1000, self.remb_bps // 1000,
+            )
         self.remb_bps = bitrate
 
     def _ask_for_keyframe(self) -> None:
@@ -1105,6 +1127,7 @@ class Sender:
             return
         self._last_pli_at = now
         if self.on_keyframe_request is not None:
+            log.info("sender: asking the source for a keyframe")
             self.on_keyframe_request()
 
     async def _discover(self, ip: str, port: int, ssrc: int) -> tuple[str, int]:
@@ -1354,6 +1377,13 @@ class Sender:
         exc = task.exception()
         if exc is not None:
             log.error("sender: egress writer crashed: %s", exc)
+
+    async def _status_loop(self) -> None:
+        while not self._closing:
+            await asyncio.sleep(30)
+            if self._closing:
+                return
+            log.info("sender status: %s", self.status())
 
     def _emit(self, packet: bytes) -> None:
         if self._udp is None or self._udp.transport is None:

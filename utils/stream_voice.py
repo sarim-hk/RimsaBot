@@ -1014,6 +1014,11 @@ class StreamProbe:
             # the expected-sequence anchor so the next frame starts at its own
             # first received sequence instead of inheriting this gap.
             self._video_incomplete += 1
+            log.info(
+                "stream voice: dropped incomplete video frame (no marker, "
+                "ts %s, seq %s, pkts %d, rtx %d)",
+                buffer["ts"], first, len(packets), len(buffer["rtx"]),
+            )
             self._video_next_seq.pop(ssrc, None)
             self._maybe_request_keyframe()
             return
@@ -1023,6 +1028,12 @@ class StreamProbe:
             # Still missing a fragment: drop it rather than feed a corrupt
             # frame to DAVE.
             self._video_incomplete += 1
+            log.info(
+                "stream voice: dropped incomplete video frame (missing %d "
+                "of %d packets, ts %s, seq %s..%s, rtx %d)",
+                count - len(order), count, buffer["ts"], first,
+                buffer["marker_seq"], len(buffer["rtx"]),
+            )
             self._maybe_request_keyframe()
             return
         order.sort(key=lambda seq: (seq - first) & 0xFFFF)
